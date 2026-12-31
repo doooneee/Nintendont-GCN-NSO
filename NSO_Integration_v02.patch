@@ -1,5 +1,5 @@
 diff --git a/kernel/HID.c b/kernel/HID.c
-index da95feb..fc398d8 100644
+index da95feb..9716d2d 100644
 --- a/kernel/HID.c
 +++ b/kernel/HID.c
 @@ -95,6 +95,21 @@ typedef void (*RumbleFunc)(u32 Enable);
@@ -47,7 +47,7 @@ index da95feb..fc398d8 100644
  	HID_Thread = do_thread_create(HIDAlarm, ((u32*)&__hid_stack_addr), ((u32)(&__hid_stack_size)), 0x78);
  	thread_continue(HID_Thread);
  
-@@ -640,6 +665,69 @@ s32 HIDOpen( u32 LoaderRequest )
+@@ -640,10 +665,75 @@ s32 HIDOpen( u32 LoaderRequest )
  	return 0;
  }
  
@@ -73,12 +73,12 @@ index da95feb..fc398d8 100644
 +        memcpy(nsogc_vendor_tx, nsogc_init_sequence[i].bytes,
 +               nsogc_init_sequence[i].length);
 +        sync_after_write(nsogc_vendor_tx,64);
-+        ret = USB_WriteBlkMsg(device_id, NSOGC_USB_VENDOR_OUT,
++        ret = USB_NSO_WriteBlkMsg(device_id, NSOGC_USB_VENDOR_OUT,
 +                    nsogc_init_sequence[i].length, nsogc_vendor_tx);
 +        if(ret < 0) return ret;
 +        memset32(nsogc_vendor_rx,0,64);
 +        sync_after_write(nsogc_vendor_rx,64);
-+        ret = USB_ReadBlkMsg(device_id, NSOGC_USB_VENDOR_IN,64,nsogc_vendor_rx);
++        ret = USB_NSO_ReadBlkMsg(device_id, NSOGC_USB_VENDOR_IN,64,nsogc_vendor_rx);
 +        if(ret < 0) return ret;
 +        sync_before_read(nsogc_vendor_rx,64);
 +    }
@@ -117,7 +117,13 @@ index da95feb..fc398d8 100644
  void HIDClose()
  {
  	IOS_Close(HIDHandle);
-@@ -659,6 +747,10 @@ static u32 HIDAlarm()
+ 	HIDHandle = -1;
++	USB_NSO_Deinitialize();
++	nsogc_vendor_host = -1;
+ }
+ 
+ static u32 HIDAlarm()
+@@ -659,6 +749,10 @@ static u32 HIDAlarm()
  			keyboardread = 1;
  		else if(msg == hidchangemsg)
  			hidchange = 1;
@@ -128,7 +134,7 @@ index da95feb..fc398d8 100644
  		else
  			hidattach = 1;
  	}
-@@ -868,8 +960,13 @@ void HIDIRQRead()
+@@ -868,8 +962,13 @@ void HIDIRQRead()
  			goto dohidirqread;
  			break;
  	}
@@ -144,7 +150,7 @@ index da95feb..fc398d8 100644
  dohidirqread:
  	HIDInterruptMessage(0, Packet, wMaxPacketSize, bEndpointAddressController, hidqueue, hidreadcontrollermsg);
  }
-@@ -1044,8 +1141,42 @@ static void KeyboardRead()
+@@ -1044,8 +1143,42 @@ static void KeyboardRead()
  
  void HIDUpdateRegisters(u32 LoaderRequest)
  {
@@ -208,34 +214,132 @@ index fdc38d3..f550fa9 100644
  	{0x3, 0xf}, {0x2, 0x1}, {0x2, 0x2}, {0x2, 0x4}, {0x2, 0x8}, {0x0, 0x0}, {0x3, 0x2}, {0x3, 0x8}, {0x3, 0x4}, {0x3, 0x1},
  	{0x2, 0x10}, {0x2, 0x40}, {0x2, 0x20}, {0x2, 0x80}, {0x2, 0xa0}, {0x2, 0x60}, {0x2, 0x50}, {0x2, 0x90}, 
 diff --git a/kernel/usb.c b/kernel/usb.c
-index 1141f26..26d889b 100644
+index 1141f26..1b91eae 100644
 --- a/kernel/usb.c
 +++ b/kernel/usb.c
-@@ -125,6 +125,14 @@ s32 USB_Initialize()
+@@ -62,6 +62,12 @@ distribution.
+ static const char __ven_path[] __attribute__((aligned(32))) = "/dev/usb/ven";
+ static s32 ven_fd = -1;
+ 
++/* IOS58 /dev/usb/ven uses the open "mode" as a handle ID (0-15) and refuses
++   an ID that is already in use. USB storage uses handle 0 (IPC_OPEN_NONE),
++   first in the PPC loader and later in this kernel, so NSO needs its own. */
++#define USB_NSO_VEN_HANDLE_ID 1
++static s32 nso_ven_fd = -1;
++
+ static s32 __usb_control_message(s32 device_id,u8 bmRequestType,u8 bmRequest,u16 wValue,u16 wIndex,u16 wLength,void *rpData)
+ {
+ 	struct _usb_msg msg ALIGNED(32); //use aligned stack instead of mem alloc
+@@ -88,7 +94,7 @@ static s32 __usb_control_message(s32 device_id,u8 bmRequestType,u8 bmRequest,u16
+ 	return IOS_Ioctlv(ven_fd, USBV5_IOCTL_CTRLMSG, 2-request_dir, request_dir, msg.vec);
+ }
+ 
+-static inline s32 __usb_interrupt_bulk_message(s32 device_id,u8 ioctl,u8 bEndpoint,u16 wLength,void *rpData)
++static inline s32 __usb_interrupt_bulk_message(s32 host_fd,s32 device_id,u8 ioctl,u8 bEndpoint,u16 wLength,void *rpData)
+ {
+ 	struct _usb_msg msg ALIGNED(32); //use aligned stack instead of mem alloc
+ 
+@@ -114,7 +120,7 @@ static inline s32 __usb_interrupt_bulk_message(s32 device_id,u8 ioctl,u8 bEndpoi
+ 	msg.vec[1].len = wLength;
+ 
+ 	u8 endpoint_dir = !!(bEndpoint & USB_ENDPOINT_IN);
+-	return IOS_Ioctlv(ven_fd, ioctl, 2-endpoint_dir, endpoint_dir, msg.vec);
++	return IOS_Ioctlv(host_fd, ioctl, 2-endpoint_dir, endpoint_dir, msg.vec);
+ }
+ 
+ s32 USB_Initialize()
+@@ -125,6 +131,35 @@ s32 USB_Initialize()
  	return IPC_OK;
  }
  
-+/* Allow the NSO controller bootstrap to reuse the USB-storage vendor host.
-+   A second open of /dev/usb/ven may fail on IOS58. */
++/* NSO controller: a separate VEN handle with its own device change hook.
++   Device resume and bulk transfers must all go through this handle. */
 +s32 USB_NSO_GetVendorHandle(void)
 +{
-+    if (ven_fd < 0) USB_Initialize();
-+    return ven_fd;
++	if (nso_ven_fd < 0)
++		nso_ven_fd = IOS_Open(__ven_path, USB_NSO_VEN_HANDLE_ID);
++
++	return nso_ven_fd;
++}
++
++void USB_NSO_Deinitialize(void)
++{
++	if (nso_ven_fd >= 0) {
++		IOS_Ioctl(nso_ven_fd, USBV5_IOCTL_SHUTDOWN, NULL, 0, NULL, 0);
++		IOS_Close(nso_ven_fd);
++		nso_ven_fd = -1;
++	}
++}
++
++s32 USB_NSO_ReadBlkMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
++{
++	return __usb_interrupt_bulk_message(nso_ven_fd,fd,USBV5_IOCTL_BULKMSG,bEndpoint,wLength,rpData);
++}
++
++s32 USB_NSO_WriteBlkMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
++{
++	return __usb_interrupt_bulk_message(nso_ven_fd,fd,USBV5_IOCTL_BULKMSG,bEndpoint,wLength,rpData);
 +}
 +
  s32 USB_Deinitialize()
  {
  	if (ven_fd >= 0) {
+@@ -138,22 +173,22 @@ s32 USB_Deinitialize()
+ 
+ s32 USB_ReadIntrMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
+ {
+-	return __usb_interrupt_bulk_message(fd,USBV5_IOCTL_INTRMSG,bEndpoint,wLength,rpData);
++	return __usb_interrupt_bulk_message(ven_fd,fd,USBV5_IOCTL_INTRMSG,bEndpoint,wLength,rpData);
+ }
+ 
+ s32 USB_WriteIntrMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
+ {
+-	return __usb_interrupt_bulk_message(fd,USBV5_IOCTL_INTRMSG,bEndpoint,wLength,rpData);
++	return __usb_interrupt_bulk_message(ven_fd,fd,USBV5_IOCTL_INTRMSG,bEndpoint,wLength,rpData);
+ }
+ 
+ s32 USB_ReadBlkMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
+ {
+-	return __usb_interrupt_bulk_message(fd,USBV5_IOCTL_BULKMSG,bEndpoint,wLength,rpData);
++	return __usb_interrupt_bulk_message(ven_fd,fd,USBV5_IOCTL_BULKMSG,bEndpoint,wLength,rpData);
+ }
+ 
+ s32 USB_WriteBlkMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData)
+ {
+-	return __usb_interrupt_bulk_message(fd,USBV5_IOCTL_BULKMSG,bEndpoint,wLength,rpData);
++	return __usb_interrupt_bulk_message(ven_fd,fd,USBV5_IOCTL_BULKMSG,bEndpoint,wLength,rpData);
+ }
+ 
+ s32 USB_ReadCtrlMsg(s32 fd,u8 bmRequestType,u8 bmRequest,u16 wValue,u16 wIndex,u16 wLength,void *rpData)
 diff --git a/kernel/usb.h b/kernel/usb.h
-index 7b5ecf3..77686b5 100644
+index 7b5ecf3..767176c 100644
 --- a/kernel/usb.h
 +++ b/kernel/usb.h
-@@ -144,6 +144,8 @@ struct _usb_msg {
+@@ -144,6 +144,11 @@ struct _usb_msg {
  	ioctlv vec[7];
  };
  
-+/* Shared IOS58 vendor host (also used by USB storage). */
++/* NSO controller's own IOS58 VEN handle (not the USB storage one). */
 +s32 USB_NSO_GetVendorHandle(void);
++void USB_NSO_Deinitialize(void);
++s32 USB_NSO_ReadBlkMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData);
++s32 USB_NSO_WriteBlkMsg(s32 fd,u8 bEndpoint,u16 wLength,void *rpData);
  s32 USB_Initialize();
  s32 USB_Deinitialize();
+ 
+diff --git a/loader/source/usbstorage.c b/loader/source/usbstorage.c
+index e38920a..98a276d 100644
+--- a/loader/source/usbstorage.c
++++ b/loader/source/usbstorage.c
+@@ -922,6 +922,11 @@ static bool __usbstorage_IsInserted(void)
+ 		if (vid == 0x0b95 && pid == 0x7720) // USB LAN
+ 			continue;
+ 
++		// NSO GameCube controller: the kernel drives it. Opening and closing
++		// it here as a disk candidate would suspend its vendor interface.
++		if (vid == 0x057e && pid == 0x2073)
++			continue;
++
+ 		if (USBStorageOGC_Open(&__usbfd, buffer[i].device_id, vid, pid) < 0)
+ 			continue;
  
