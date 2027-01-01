@@ -1,5 +1,5 @@
 diff --git a/kernel/HID.c b/kernel/HID.c
-index da95feb..9716d2d 100644
+index da95feb..cf4e205 100644
 --- a/kernel/HID.c
 +++ b/kernel/HID.c
 @@ -95,6 +95,21 @@ typedef void (*RumbleFunc)(u32 Enable);
@@ -47,7 +47,19 @@ index da95feb..9716d2d 100644
  	HID_Thread = do_thread_create(HIDAlarm, ((u32*)&__hid_stack_addr), ((u32)(&__hid_stack_size)), 0x78);
  	thread_continue(HID_Thread);
  
-@@ -640,10 +665,75 @@ s32 HIDOpen( u32 LoaderRequest )
+@@ -571,6 +596,11 @@ s32 HIDOpen( u32 LoaderRequest )
+ 				sync_after_write(Packet, MemPacketSize);
+ 
+ 				memset32(HID_Packet, 0, MemPacketSize);
++				if(DeviceVID == NSOGC_USB_VID && DevicePID == NSOGC_USB_PID)
++				{	/* centred sticks until the first real report arrives */
++					((u8*)HID_Packet)[2] = 128; ((u8*)HID_Packet)[3] = 127;
++					((u8*)HID_Packet)[4] = 128; ((u8*)HID_Packet)[5] = 128;
++				}
+ 				sync_after_write(HID_Packet, MemPacketSize);
+ 
+ 				bool Polltype = HID_CTRL->Polltype;
+@@ -640,10 +670,80 @@ s32 HIDOpen( u32 LoaderRequest )
  	return 0;
  }
  
@@ -63,7 +75,12 @@ index da95feb..9716d2d 100644
 +
 +    memset32(io_buffer,0,32);
 +    io_buffer[0] = device_id;
++    /* VEN only lets the owning handle resume a device. This is not handle 0,
++       so claim it first (ioctl 4 = Attach). A refusal shows up below. */
++    sync_after_write(io_buffer,32);
++    IOS_Ioctl(nsogc_vendor_host, 4, io_buffer,32,NULL,0);
 +    io_buffer[2] = 1; /* resume */
++    sync_after_write(io_buffer,32);
 +    ret = IOS_Ioctl(nsogc_vendor_host, ResumeDevice, io_buffer,32,NULL,0);
 +    if (ret < 0) return ret;
 +
@@ -123,7 +140,7 @@ index da95feb..9716d2d 100644
  }
  
  static u32 HIDAlarm()
-@@ -659,6 +749,10 @@ static u32 HIDAlarm()
+@@ -659,6 +759,10 @@ static u32 HIDAlarm()
  			keyboardread = 1;
  		else if(msg == hidchangemsg)
  			hidchange = 1;
@@ -134,7 +151,7 @@ index da95feb..9716d2d 100644
  		else
  			hidattach = 1;
  	}
-@@ -868,8 +962,13 @@ void HIDIRQRead()
+@@ -868,8 +972,13 @@ void HIDIRQRead()
  			goto dohidirqread;
  			break;
  	}
@@ -150,7 +167,7 @@ index da95feb..9716d2d 100644
  dohidirqread:
  	HIDInterruptMessage(0, Packet, wMaxPacketSize, bEndpointAddressController, hidqueue, hidreadcontrollermsg);
  }
-@@ -1044,8 +1143,42 @@ static void KeyboardRead()
+@@ -1044,8 +1153,42 @@ static void KeyboardRead()
  
  void HIDUpdateRegisters(u32 LoaderRequest)
  {
